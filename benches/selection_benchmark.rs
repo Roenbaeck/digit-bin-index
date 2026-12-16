@@ -28,7 +28,11 @@ impl FenwickTree {
         index += 1;
         while index <= self.capacity {
             self.tree[index] += delta;
-            index += index & index.wrapping_neg();
+            // Classic Fenwick step; `isolate_lowest_one()` needs a very recent Rust.
+            #[allow(clippy::manual_isolate_lowest_one)]
+            {
+                index += index & index.wrapping_neg();
+            }
         }
     }
 
