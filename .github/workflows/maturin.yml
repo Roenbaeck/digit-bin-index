@@ -26,13 +26,16 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - name: Check formatting
         run: cargo fmt --all -- --check
+      # --locked fails the build if Cargo.lock is out of date (e.g. after a
+      # version bump in Cargo.toml), which would otherwise break publishing.
       - name: Run Clippy
-        run: cargo clippy --all-targets --all-features -- -D warnings
+        run: cargo clippy --locked --all-targets --all-features -- -D warnings
       - name: Run Rust tests
-        run: cargo test --all-features
+        run: cargo test --locked --all-features
 
   python-test:
-    runs-on: ubuntu-latest
+    # Pinned: setup-python has no Python 3.8 (our abi3 minimum) after 24.04.
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -171,7 +174,8 @@ jobs:
           path: dist
 
   sdist:
-    runs-on: ubuntu-latest
+    # Pinned: setup-python has no Python 3.8 (our abi3 minimum) after 24.04.
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -218,3 +222,44 @@ jobs:
         with:
           command: upload
           args: --non-interactive --skip-existing wheels-*/*
+
+  publish-crate:
+    name: Publish to crates.io
+    runs-on: ubuntu-latest
+    if: ${{ startsWith(github.ref, 'refs/tags/') || github.event_name == 'workflow_dispatch' }}
+    needs: [test, release]
+    permissions:
+      contents: read
+      # Used to get a short-lived crates.io token via trusted publishing
+      id-token: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Check whether this version is already on crates.io
+        id: check
+        run: |
+          name=$(cargo metadata --no-deps --format-version 1 | jq -r '.packages[0].name')
+          version=$(cargo metadata --no-deps --format-version 1 | jq -r '.packages[0].version')
+          if [[ "$GITHUB_REF" == refs/tags/* && "$GITHUB_REF_NAME" != "v$version" ]]; then
+            echo "::error::Tag $GITHUB_REF_NAME does not match Cargo.toml version $version"
+            exit 1
+          fi
+          status=$(curl -s -o /dev/null -w '%{http_code}' \
+            -A "$name-ci (https://github.com/$GITHUB_REPOSITORY)" \
+            "https://crates.io/api/v1/crates/$name/$version")
+          case "$status" in
+            200) echo "$name $version is already on crates.io, skipping"
+                 echo "publish=false" >> "$GITHUB_OUTPUT" ;;
+            404) echo "publish=true" >> "$GITHUB_OUTPUT" ;;
+            *)   echo "::error::Unexpected HTTP $status from crates.io"
+                 exit 1 ;;
+          esac
+      - name: Authenticate with crates.io
+        if: steps.check.outputs.publish == 'true'
+        id: auth
+        uses: rust-lang/crates-io-auth-action@v1
+      - name: Publish to crates.io
+        if: steps.check.outputs.publish == 'true'
+        run: cargo publish --locked
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}
