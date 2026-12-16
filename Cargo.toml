@@ -1,6 +1,6 @@
 [package]
 name = "digit-bin-index"
-version = "0.4.3"
+version = "0.4.4"
 edition = "2021"
 authors = ["Lars Rönnbäck <lars.ronnback@anchormodeling.com>"]
 license = "MIT"
@@ -26,6 +26,7 @@ python-bindings = ["dep:pyo3"]
 
 [dev-dependencies]
 criterion = { version = "0.7", features = ["html_reports"] }
+rand_xoshiro = "0.7"
 
 [lib]
 name = "digit_bin_index"

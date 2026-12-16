@@ -315,6 +315,12 @@ and `OverflowError` for an ID that does not fit the selected backend. Batch
 addition validates the complete input before changing the tree. Batch removal
 is ordered and partially mutating when a valid `(ID, weight)` pair is missing.
 
+On an empty index, `add_many` groups batches of at least
+`max(256, 10^precision / 2)` items by quantized weight. It builds each occupied
+prefix once and keeps IDs in input order within each bin. Smaller batches and
+updates to a populated index use the per-item path. See the
+[fresh-index PPS benchmark](https://github.com/Roenbaeck/digit-bin-index/blob/main/benches/build_pps.md) for timings and peak memory.
+
 Counts and scaled-weight sums use `u64` and are checked before growth. At
 precision 9, repeatedly adding weights near one reaches the scaled-mass limit at
 roughly 18.4 billion items; the insertion that would exceed the limit returns an
@@ -476,7 +482,7 @@ Add to your `Cargo.toml`:
 
 ```toml
 [dependencies]
-digit-bin-index = "0.4.2" # Replace with the latest version from crates.io
+digit-bin-index = "0.4.4"
 ```
 
 Example usage:

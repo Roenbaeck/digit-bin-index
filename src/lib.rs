@@ -17,6 +17,7 @@ use wyrand::WyRand;
 // The default precision to use if none is specified in the constructor.
 const DEFAULT_PRECISION: u8 = 3;
 const MAX_PRECISION: usize = 9;
+const MIN_GROUPED_BATCH: usize = 256;
 const FISHER_CONVOLUTION_BLOCK_SIZE: usize = 32;
 const FISHER_CONVOLUTION_MIN_BINS: usize = 4_096;
 const FISHER_CONVOLUTION_MAX_BIN_COUNT: u64 = 64;
@@ -457,6 +458,11 @@ pub trait DigitBin: Clone + Default {
     /// Largest ID representable by this backend without truncation.
     const MAX_ID: u64;
 
+    /// Creates an empty bin for a known number of IDs during batch construction.
+    fn with_capacity(_capacity: usize) -> Self {
+        Self::default()
+    }
+
     /// Inserts an ID and reports whether it was newly stored.
     fn insert(&mut self, id: u64) -> bool;
     fn remove(&mut self, id: u64) -> bool;
@@ -476,6 +482,10 @@ pub trait DigitBin: Clone + Default {
 
 impl DigitBin for Vec<u32> {
     const MAX_ID: u64 = u32::MAX as u64;
+
+    fn with_capacity(capacity: usize) -> Self {
+        Vec::with_capacity(capacity)
+    }
 
     fn insert(&mut self, id: u64) -> bool {
         let Ok(id) = u32::try_from(id) else {
@@ -1154,8 +1164,8 @@ impl DigitBinIndex {
     /// Adds multiple items after validating the complete input.
     ///
     /// Validation is atomic: no item is inserted if any weight, ID, duplicate, or
-    /// aggregate-capacity check fails. Tree insertion remains one radix traversal
-    /// per item; this method does not currently group equal weight paths.
+    /// aggregate-capacity check fails. Large batches on an empty index can be
+    /// grouped by weight, preserving input order within each bin.
     ///
     /// # Arguments
     ///
@@ -1733,24 +1743,23 @@ impl<B: DigitBin> DigitBinIndexGeneric<B> {
     /// Quantizes a finite weight in `(0, 1)` to the nearest representable bin.
     /// Values within half a bin of either boundary are clamped to the smallest
     /// or largest representable positive weight.
-    fn weight_to_digits(
-        &self,
-        weight: f64,
-        digits: &mut [u8; MAX_PRECISION],
-    ) -> Result<u64, DigitBinError> {
+    fn quantize(&self, weight: f64) -> Result<u64, DigitBinError> {
         if !weight.is_finite() || weight <= 0.0 || weight >= 1.0 {
             return Err(DigitBinError::InvalidWeight(weight));
         }
 
         let maximum = self.scale as u64 - 1;
         let scaled = (weight * self.scale).round() as u64;
-        let scaled = scaled.clamp(1, maximum);
+        Ok(scaled.clamp(1, maximum))
+    }
 
-        let mut temp = scaled;
-        for i in (0..self.precision as usize).rev() {
-            digits[i] = (temp % 10) as u8;
-            temp /= 10;
-        }
+    fn weight_to_digits(
+        &self,
+        weight: f64,
+        digits: &mut [u8; MAX_PRECISION],
+    ) -> Result<u64, DigitBinError> {
+        let scaled = self.quantize(weight)?;
+        Self::scaled_to_digits(scaled, self.precision, digits);
         Ok(scaled)
     }
 
@@ -1852,8 +1861,8 @@ impl<B: DigitBin> DigitBinIndexGeneric<B> {
         true
     }
 
-    /// Validates a batch atomically, then performs one radix traversal per item.
-    /// Equal weight paths are not currently grouped for insertion.
+    /// Validates the batch atomically. For a sufficiently dense initial batch,
+    /// builds each occupied weight prefix once.
     ///
     /// # Arguments
     ///
@@ -1864,8 +1873,22 @@ impl<B: DigitBin> DigitBinIndexGeneric<B> {
             return Ok(());
         }
 
+        // At most two offsets per item, even at precision 9. On 64-bit targets
+        // this caps scratch space at 28 bytes/item vs 32 for staged digit paths.
+        let min_batch = MIN_GROUPED_BATCH.max(self.scale as usize / 2);
+        if self.count() == 0 && items.len() >= min_batch {
+            self.build_grouped(items)
+        } else {
+            self.insert_batch(items)
+        }
+    }
+
+    fn validate_batch(
+        &self,
+        items: &[(u64, f64)],
+        mut stage: impl FnMut(u64, u64),
+    ) -> Result<RoaringTreemap, DigitBinError> {
         let mut pending_ids = RoaringTreemap::new();
-        let mut prepared = Vec::with_capacity(items.len());
         let mut total_scaled = 0u64;
         for &(id, weight) in items {
             if id > B::MAX_ID {
@@ -1877,15 +1900,14 @@ impl<B: DigitBin> DigitBinIndexGeneric<B> {
             if !pending_ids.insert(id) {
                 return Err(DigitBinError::DuplicateId(id));
             }
-            let mut digits = [0u8; MAX_PRECISION];
-            let scaled = self.weight_to_digits(weight, &mut digits)?;
+            let scaled = self.quantize(weight)?;
             total_scaled = total_scaled
                 .checked_add(scaled)
                 .ok_or(DigitBinError::CapacityOverflow)?;
-            prepared.push((id, scaled, digits));
+            stage(id, scaled);
         }
         let added_count =
-            u64::try_from(prepared.len()).map_err(|_| DigitBinError::CapacityOverflow)?;
+            u64::try_from(items.len()).map_err(|_| DigitBinError::CapacityOverflow)?;
         self.root
             .content_count
             .checked_add(added_count)
@@ -1901,7 +1923,16 @@ impl<B: DigitBin> DigitBinIndexGeneric<B> {
                 .expect("non-disjoint ID sets have an intersection");
             return Err(DigitBinError::DuplicateId(duplicate));
         }
+        Ok(pending_ids)
+    }
 
+    fn insert_batch(&mut self, items: &[(u64, f64)]) -> Result<(), DigitBinError> {
+        let mut prepared = Vec::with_capacity(items.len());
+        let pending_ids = self.validate_batch(items, |id, scaled| {
+            let mut digits = [0u8; MAX_PRECISION];
+            Self::scaled_to_digits(scaled, self.precision, &mut digits);
+            prepared.push((id, scaled, digits));
+        })?;
         for (id, scaled, digits) in prepared {
             if !Self::add_recurse(&mut self.root, id, scaled, &digits, 1, self.precision) {
                 return Err(DigitBinError::InvariantViolation);
@@ -1910,6 +1941,83 @@ impl<B: DigitBin> DigitBinIndexGeneric<B> {
         self.ids |= pending_ids;
         self.order_generation = self.order_generation.wrapping_add(1);
         Ok(())
+    }
+
+    fn build_grouped(&mut self, items: &[(u64, f64)]) -> Result<(), DigitBinError> {
+        debug_assert_eq!(self.count(), 0);
+        let mut offsets = vec![0usize; self.scale as usize];
+        let mut weights = Vec::with_capacity(items.len());
+        let pending_ids = self.validate_batch(items, |_, scaled| {
+            offsets[scaled as usize] += 1;
+            // At most nine decimal digits.
+            weights.push(scaled as u32);
+        })?;
+
+        // Stable counting sort. Each cursor starts at its bin's first slot
+        // and finishes at its exclusive end. Preserve the order used by add().
+        let mut start = 0;
+        for offset in &mut offsets {
+            let count = *offset;
+            *offset = start;
+            start += count;
+        }
+        let mut ids = vec![0; items.len()];
+        for (&(id, _), weight) in items.iter().zip(weights) {
+            let cursor = &mut offsets[weight as usize];
+            ids[*cursor] = id;
+            *cursor += 1;
+        }
+        self.root = Self::build_prefix(&offsets, 0, &ids, 0)?;
+        self.ids = pending_ids;
+        self.order_generation = self.order_generation.wrapping_add(1);
+        Ok(())
+    }
+
+    fn build_prefix(
+        ends: &[usize],
+        first_weight: usize,
+        ids: &[u64],
+        mut start: usize,
+    ) -> Result<Node<B>, DigitBinError> {
+        let mut children = DigitIndex::new();
+        let mut mass = 0;
+        let mut count = 0;
+        // Each tenth of the weight range shares the next decimal digit.
+        // Empty prefixes need no allocation or traversal of finer digits.
+        let width = ends.len() / 10;
+        for (digit, range) in ends.chunks_exact(width).enumerate() {
+            let end = range[width - 1];
+            if start == end {
+                continue;
+            }
+            let weight = first_weight + digit * width;
+            let child = if width == 1 {
+                let mut bin = B::with_capacity(end - start);
+                for &id in &ids[start..end] {
+                    if !bin.insert(id) {
+                        return Err(DigitBinError::InvariantViolation);
+                    }
+                }
+                let len = (end - start) as u64;
+                Node {
+                    content: NodeContent::Bin(bin),
+                    content_count: len,
+                    accumulated_value: weight as u64 * len,
+                }
+            } else {
+                Self::build_prefix(range, weight, ids, start)?
+            };
+            // Every subtree is bounded by the validated batch totals.
+            mass += child.accumulated_value;
+            count += child.content_count;
+            children.get_or_insert_with(digit, || child);
+            start = end;
+        }
+        Ok(Node {
+            content: NodeContent::DigitIndex(children),
+            content_count: count,
+            accumulated_value: mass,
+        })
     }
 
     pub fn remove(&mut self, individual_id: u64, weight: f64) -> Result<bool, DigitBinError> {
@@ -3296,6 +3404,9 @@ mod python {
 }
 
 #[cfg(test)]
+mod build_bench;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use rand::rngs::StdRng;
@@ -3475,6 +3586,10 @@ mod tests {
             count_overflow.add(1, 0.1),
             Err(DigitBinError::CapacityOverflow)
         );
+        assert_eq!(
+            count_overflow.add_many(&[(1, 0.1)]),
+            Err(DigitBinError::CapacityOverflow)
+        );
 
         let mut mass_overflow = DigitBinIndexGeneric::<Vec<u32>>::with_precision(1);
         mass_overflow.root.accumulated_value = u64::MAX;
@@ -3499,6 +3614,108 @@ mod tests {
             Err(DigitBinError::InvalidWeight(_))
         ));
         assert_eq!(index.count(), 0);
+        assert_index_invariants(&index);
+    }
+
+    #[test]
+    fn grouped_build_matches_seeded_draws_and_mutations() {
+        fn exercise<B: DigitBin>() {
+            let mut rng = StdRng::seed_from_u64(42);
+            let mut items: Vec<_> = (0..5_000)
+                .map(|id| {
+                    let weight = match id % 8 {
+                        0 => f64::MIN_POSITIVE,
+                        1 => 0.999_999,
+                        2 => 0.005_05,
+                        3 => 0.005_11,
+                        _ => rng.random_range(0.0001..0.9999),
+                    };
+                    (B::MAX_ID - id, weight)
+                })
+                .collect();
+            items.shuffle(&mut rng);
+            let mut batch = DigitBinIndexGeneric::<B>::with_precision(4);
+            let mut single = batch.clone();
+            batch.add_many(&items).unwrap();
+            for &(id, weight) in &items {
+                single.add(id, weight).unwrap();
+            }
+            assert_eq!(batch.ids, single.ids);
+            assert_eq!(batch.total_weight(), single.total_weight());
+            assert_index_invariants(&batch);
+            let mut other_rng = rng.clone();
+            let sample = batch.select_pps_many_with_rng(700, &mut rng).unwrap();
+            assert_eq!(
+                sample,
+                single
+                    .select_pps_many_with_rng(700, &mut other_rng)
+                    .unwrap()
+            );
+            let removed = batch
+                .select_pps_many_and_remove_with_rng(125, &mut rng)
+                .unwrap();
+            assert_eq!(
+                removed,
+                single
+                    .select_pps_many_and_remove_with_rng(125, &mut other_rng)
+                    .unwrap()
+            );
+            for index in [&mut batch, &mut single] {
+                index.add_many(&removed).unwrap();
+                let (id, weight) = items[0];
+                assert!(index.remove(id, weight).unwrap());
+                index.add(id, 0.1111).unwrap();
+                assert_index_invariants(index);
+                assert_mass_ordered(&mut index.root, index.order_generation);
+            }
+            for _ in 0..100 {
+                assert_eq!(
+                    batch.select_and_remove_with_rng(&mut rng),
+                    single.select_and_remove_with_rng(&mut other_rng)
+                );
+            }
+            assert_index_invariants(&batch);
+        }
+
+        exercise::<Vec<u32>>();
+        exercise::<RoaringBitmap>();
+        exercise::<RoaringTreemap>();
+    }
+
+    #[test]
+    fn grouped_build_validation_is_atomic() {
+        let mut index = DigitBinIndexGeneric::<Vec<u32>>::with_precision(2);
+        let mut items: Vec<_> = (0..MIN_GROUPED_BATCH as u64).map(|id| (id, 0.2)).collect();
+        let too_large = u64::from(u32::MAX) + 1;
+        for (invalid, expected) in [
+            ((0, 0.9), DigitBinError::DuplicateId(0)),
+            (
+                (too_large, 0.1),
+                DigitBinError::IdOutOfRange {
+                    id: too_large,
+                    maximum: u32::MAX as u64,
+                },
+            ),
+            ((900, 1.0), DigitBinError::InvalidWeight(1.0)),
+        ] {
+            items.push(invalid);
+            assert_eq!(index.add_many(&items), Err(expected));
+            items.pop();
+            assert_index_invariants(&index);
+            assert_eq!(aggregate_tree(&index.root), (0, 0, 1));
+        }
+        index.root.accumulated_value = u64::MAX - 1;
+        assert_eq!(index.add_many(&items), Err(DigitBinError::CapacityOverflow));
+        assert_eq!(index.root.accumulated_value, u64::MAX - 1);
+        assert!(index.ids.is_empty());
+        index.root.accumulated_value = 0;
+        index.add_many(&items).unwrap();
+        let mut more: Vec<_> = (1_000..2_000).map(|id| (id, 0.4)).collect();
+        more.push((1, 0.5));
+        assert_eq!(index.add_many(&more), Err(DigitBinError::DuplicateId(1)));
+        assert_eq!(index.count(), items.len() as u64);
+        assert!(index.remove_many(&items).unwrap());
+        index.add_many(&more).unwrap();
         assert_index_invariants(&index);
     }
 
@@ -3708,9 +3925,10 @@ mod tests {
     fn test_pps_first_order_inclusion_probabilities() {
         const SIMULATIONS: usize = 40_000;
         let mut index = DigitBinIndexGeneric::<Vec<u32>>::with_precision(1);
-        for (id, weight) in [(0, 0.1), (1, 0.1), (2, 0.2), (3, 0.2), (4, 0.3), (5, 0.3)] {
-            index.add(id, weight).unwrap();
-        }
+        // Force the grouped path even for this small distribution.
+        index
+            .build_grouped(&[(0, 0.1), (1, 0.1), (2, 0.2), (3, 0.2), (4, 0.3), (5, 0.3)])
+            .unwrap();
 
         let expected = [0.25, 0.25, 0.5, 0.5, 0.75, 0.75];
         let mut included = [0usize; 6];
@@ -3739,10 +3957,9 @@ mod tests {
     fn test_pps_certainty_items_and_removal_contract() {
         const SIMULATIONS: usize = 10_000;
         let mut index = DigitBinIndexGeneric::<Vec<u32>>::with_precision(2);
-        index.add(0, 0.9).unwrap();
-        for id in 1..=10 {
-            index.add(id, 0.01).unwrap();
-        }
+        let mut items = vec![(0, 0.9)];
+        items.extend((1..=10).map(|id| (id, 0.01)));
+        index.build_grouped(&items).unwrap();
 
         let mut low_inclusions = [0usize; 10];
         let mut rng = StdRng::seed_from_u64(0xCE27_2026);
