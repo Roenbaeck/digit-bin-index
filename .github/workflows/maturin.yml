@@ -34,7 +34,8 @@ jobs:
         run: cargo test --locked --all-features
 
   python-test:
-    runs-on: ubuntu-latest
+    # Pinned: setup-python has no Python 3.8 (our abi3 minimum) after 24.04.
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -173,7 +174,8 @@ jobs:
           path: dist
 
   sdist:
-    runs-on: ubuntu-latest
+    # Pinned: setup-python has no Python 3.8 (our abi3 minimum) after 24.04.
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
