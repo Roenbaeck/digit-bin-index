@@ -1,6 +1,6 @@
 [package]
 name = "digit-bin-index"
-version = "0.5.0"
+version = "0.5.1"
 edition = "2021"
 authors = ["Lars Rönnbäck <lars.ronnback@anchormodeling.com>"]
 license = "MIT"
@@ -14,6 +14,7 @@ categories = ["data-structures", "algorithms", "science", "simulation"]
 wyrand = "0.3"
 rand = "0.9" 
 rand_distr = "0.5"
+rayon = { version = "1.11", optional = true }
 roaring = "0.11"
 
 [dependencies.pyo3]
@@ -22,6 +23,7 @@ features = ["abi3-py38", "macros"]
 optional = true
 
 [features]
+parallel = ["dep:rayon"]
 python-bindings = ["dep:pyo3"]
 
 [dev-dependencies]
