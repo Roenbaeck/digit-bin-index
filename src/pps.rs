@@ -3,6 +3,11 @@ use rand::{seq::SliceRandom, Rng};
 #[cfg(feature = "parallel")]
 use rayon::prelude::*;
 
+#[cfg(all(test, feature = "parallel"))]
+mod bench;
+#[cfg(feature = "parallel")]
+mod grouping;
+
 // At most one million counters per histogram, even for nine-digit weights.
 const MAX_HISTOGRAM_LEN: usize = 1_000_000;
 
@@ -19,6 +24,10 @@ const MIN_CHUNK: usize = 128 * 1024;
 /// state match a fresh [`DigitBinIndex::small`](crate::DigitBinIndex::small)
 /// populated in slice order with IDs `0..weights.len()` when those IDs fit in
 /// `u32`. Other backends share the sampling design but may order IDs differently.
+///
+/// With the `parallel` feature, large dense draws can also group rows in
+/// parallel. Each bin retains the original slice order. Allocation and rank
+/// sampling always use the supplied RNG on the calling thread.
 ///
 /// # Errors
 ///
@@ -79,7 +88,15 @@ pub fn sample_pps_indices_with_rng(
         && slots <= scaled.len().saturating_mul(4)
         && u32::try_from(scaled.len()).is_ok()
     {
-        sample_dense(&scaled, slots, mass, k, rng)
+        sample_dense(
+            &scaled,
+            slots,
+            mass,
+            k,
+            rng,
+            #[cfg(feature = "parallel")]
+            grouping::Grouping::Auto,
+        )
     } else {
         sample_sparse(&scaled, mass, k, rng)
     }
@@ -126,36 +143,44 @@ fn prepare(weights: &[f64], scale: u64, store: bool) -> Result<(Vec<u32>, u64), 
     Ok((scaled, mass))
 }
 
-fn histogram(scaled: &[u32], slots: usize) -> Vec<u32> {
-    let count = |chunk: &[u32]| {
-        let mut offsets = vec![0u32; slots];
-        for &weight in chunk {
-            offsets[weight as usize] += 1;
-        }
-        offsets
-    };
+fn count_rows(scaled: &[u32], slots: usize) -> Vec<u32> {
+    let mut offsets = vec![0u32; slots];
+    for &weight in scaled {
+        offsets[weight as usize] += 1;
+    }
+    offsets
+}
 
-    #[cfg(feature = "parallel")]
-    {
-        // Cap private counters at eight million in total and at one per row.
-        let parts = (scaled.len() / slots.max(MIN_CHUNK)).min(8);
-        if parts >= 2 {
-            let workers = parts.min(super::parallel::workers());
-            if workers > 1 {
-                return scaled
-                    .par_chunks(scaled.len().div_ceil(workers))
-                    .map(count)
-                    .reduce_with(|mut a, b| {
-                        for (sum, &value) in a.iter_mut().zip(&b) {
-                            *sum += value;
-                        }
-                        a
-                    })
-                    .expect("at least two chunks");
-            }
+// Only group rows in bins that contributed to this draw. Stable scatter
+// preserves the insertion order of the vector-backed index. Each cursor is
+// bounded by the validated input length, so u32::MAX is never writable.
+fn scatter(
+    scaled: &[u32],
+    base: usize,
+    offsets: &mut [u32],
+    bins: &[WeightBin],
+    counts: &[u64],
+) -> Vec<u32> {
+    let mut len = 0;
+    for (bin, &draws) in bins.iter().zip(counts) {
+        let cursor = &mut offsets[bin.scaled_weight as usize];
+        if draws == 0 {
+            *cursor = u32::MAX;
+        } else {
+            let size = *cursor;
+            *cursor = len;
+            len += size;
         }
     }
-    count(scaled)
+    let mut rows = vec![0; len as usize];
+    for (row, &weight) in scaled.iter().enumerate() {
+        let cursor = &mut offsets[weight as usize];
+        if *cursor != u32::MAX {
+            rows[*cursor as usize] = (base + row) as u32;
+            *cursor += 1;
+        }
+    }
+    rows
 }
 
 fn sample_dense(
@@ -164,8 +189,12 @@ fn sample_dense(
     mass: u64,
     k: u64,
     rng: &mut impl Rng,
+    #[cfg(feature = "parallel")] grouping: grouping::Grouping,
 ) -> Result<Vec<usize>, DigitBinError> {
-    let mut offsets = histogram(scaled, slots);
+    #[cfg(feature = "parallel")]
+    let (mut offsets, locals) = grouping::histogram(scaled, slots, k, grouping);
+    #[cfg(not(feature = "parallel"))]
+    let mut offsets = count_rows(scaled, slots);
     let bins: Vec<_> = offsets
         .iter()
         .enumerate()
@@ -177,29 +206,13 @@ fn sample_dense(
         .collect();
     let counts = sample_pps_counts(&bins, mass, k, rng).ok_or(DigitBinError::InvariantViolation)?;
 
-    // Only group rows in bins that contributed to this draw. Stable scatter
-    // preserves the insertion order of the vector-backed index.
-    // Each cursor is bounded by the validated input length. u32::MAX is
-    // never a writable position, even for exactly u32::MAX input rows.
-    let mut len = 0;
-    for (bin, &draws) in bins.iter().zip(&counts) {
-        let cursor = &mut offsets[bin.scaled_weight as usize];
-        if draws == 0 {
-            *cursor = u32::MAX;
-        } else {
-            *cursor = len;
-            len += bin.count as u32;
-        }
+    #[cfg(feature = "parallel")]
+    if !locals.is_empty() && grouping.use_parts(scaled.len(), bins.len()) {
+        return grouping::draw(scaled, offsets, locals, &bins, &counts, k, rng);
     }
-    let mut rows = vec![0; len as usize];
-    for (row, &weight) in scaled.iter().enumerate() {
-        let cursor = &mut offsets[weight as usize];
-        if *cursor != u32::MAX {
-            rows[*cursor as usize] = row as u32;
-            *cursor += 1;
-        }
-    }
-
+    #[cfg(feature = "parallel")]
+    drop(locals);
+    let rows = scatter(scaled, 0, &mut offsets, &bins, &counts);
     let mut result = Vec::with_capacity(k as usize);
     for (bin, draws) in bins.iter().zip(counts) {
         if draws != 0 {

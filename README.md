@@ -539,7 +539,7 @@ Add to your `Cargo.toml`:
 
 ```toml
 [dependencies]
-digit-bin-index = "0.5.1"
+digit-bin-index = "0.5.2"
 ```
 
 When upgrading from 0.4, add a case for `DigitBinError::SampleSizeTooLarge`
@@ -597,7 +597,7 @@ Cargo feature, use this dependency in your application's `Cargo.toml`.
 
 ```toml
 [dependencies]
-digit-bin-index = { version = "0.5.1", features = ["parallel"] }
+digit-bin-index = { version = "0.5.2", features = ["parallel"] }
 ```
 
 Keep using the same selection methods. The library decides which preparation
@@ -605,15 +605,16 @@ steps have enough work to use multiple threads.
 
 | Selection | Work that can run in parallel |
 | --- | --- |
-| `sample_pps_indices_with_rng` | Quantizing weights, counting dense bins, or sorting sparse rows |
+| `sample_pps_indices_with_rng` | Quantizing weights, counting and grouping dense rows, or sorting sparse rows |
 | `select_pps_many` | Collecting occupied weight bins from independent subtrees |
 | `select_bernoulli_many` | Collecting bins and preparing binomial distributions |
 | `select_many` (Fisher) | Collecting bins and building convolution blocks |
 
 These optimizations also apply to the corresponding removal and caller-RNG
-variants. Single draws and sequential Wallenius removals stay serial. For a
-fixed input, backend, RNG state and dependency versions, switching worker
-counts preserves the ordered results, subsequent RNG state and removals.
+variants. Single draws from an index and sequential Wallenius removals
+stay serial. For fixed inputs, backend, RNG state and dependency versions,
+switching worker counts preserves the ordered results, subsequent RNG
+state and removals.
 All randomness and index updates stay on the calling thread.
 
 The library uses the current Rayon pool. Set `RAYON_NUM_THREADS` before the
@@ -632,10 +633,38 @@ fn draw(index: &mut DigitBinIndex, k: u64) -> Option<Vec<(u64, f64)>> {
 The override is local to the current thread and lasts for the closure's
 duration.
 
+###### When dense PPS groups rows in parallel
+
+For one-shot PPS, rows with the same rounded weight stay in input order.
+Starting with 0.5.2, Rust with the `parallel` feature and Python can group
+these rows across multiple workers.
+
+For a nonzero draw with at least two distinct rounded weights, the sampler
+groups rows in parallel when **all** of these conditions hold.
+
+- At least two workers are available and the sample is **at most 25%** of
+  the population.
+- There are **at least three rows per distinct rounded weight** on average.
+  For example, 3M rows can have up to 1M distinct weights.
+- The input fits the dense representation (at most `u32::MAX` rows) and
+  is large enough for two histograms. The minimum is **2M rows at six
+  digits** or **262,144 rows at one to five digits**.
+
+With eight workers, drawing 100,000 rows from 10M six-digit weights took
+**9.4 ms** for 256 repeating weights and **34.2–34.5 ms** for uniform random
+weights. Grouping on one thread with the same pool took **18.1–18.4 ms**
+and **44.8–45.0 ms**, respectively. These are medians from two runs on
+prepared inputs on a 10-core Apple M1 Pro.
+
+Larger samples can still use parallel weight preparation and counting.
+Seven to nine digits use the sparse sort. Equal weights use a direct
+sample. See the [grouping benchmarks](https://github.com/Roenbaeck/digit-bin-index/blob/main/benches/parallel.md#dense-pps-row-grouping)
+for the crossover measurements and reproduction command.
+
 ###### Choosing a worker count
 
 For **one-shot PPS with six-digit, uniformly distributed weights**, start
-with **2 workers at 500k rows, 4 at 1M and 6 at 4–10M** for a 1% sample.
+with **2 workers at 500k rows, 4 at 1M, 6 at 4M and 8 at 10M** for a 1% sample.
 Drawing a larger share of the population often needs fewer workers to get
 close to the best time. Weight preparation can run in parallel, while
 sampling rows from each bin still uses the caller's RNG in order.
@@ -647,24 +676,27 @@ drawn (`k`) or the fraction of the population drawn (`k / n`).
 | Population | 100 rows | 1% | 10% | 50% |
 | ---: | ---: | ---: | ---: | ---: |
 | 100k | 1 | 1 | 1 | 1 |
-| 500k | 2 | 2 | 2 | 2 |
-| 1M | 4 | 4 | 4 | 2 |
-| 4M | 6 | 6 | 6 | 2 |
-| 10M | 8 | 6 | 4 | 4 |
+| 500k | 4 | 2 | 2 | 2 |
+| 1M | 4 | 4 | 2 | 2 |
+| 4M | 8 | 6 | 6 | 2 |
+| 10M | 8 | 8 | 8 | 4 |
 
 Precision and repeated weights matter. For 10,000 draws from 1M rows,
 the recommendation rose from 4 to **8 workers** at four or eight digits,
 or with just 256 distinct weights at six digits. At 10M rows with 256
-weights and a 1% draw, try both 8 and 10.
+weights and a 1% draw, **10 workers** met the cutoff in both runs and
+8 met it in one. Grouping uses at most eight partitions, while quantizing
+the input can use the entire pool.
 
 For an **existing index**, try **2–4 workers** for PPS and Bernoulli with
 many occupied bins, or **6–8** for Fisher batches that use convolution.
 Small draws that stay on a serial path gain nothing from a larger pool.
 
 For a mix of workloads, **8 workers** met the 5% cutoff in both runs for
-65 of 69 cases on this machine. Set `RAYON_NUM_THREADS=8` or reuse a pool
-sized for your usual workload. If you run several simulations concurrently,
-also measure total throughput with one worker per simulation. See the
+63 of 69 cases on this machine. **10 workers** did so for 66 of 69.
+Start with `RAYON_NUM_THREADS=8` or reuse a pool sized for your usual
+workload. If you run several simulations concurrently, also measure total
+throughput with one worker per simulation. See the
 [worker sweep and timings](https://github.com/Roenbaeck/digit-bin-index/blob/main/benches/parallel.md#choosing-a-worker-count)
 to tune for your machine.
 
