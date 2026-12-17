@@ -142,3 +142,63 @@ fn indexed_draws_and_removals_preserve_order_rng_and_tree_state() {
     check::<RoaringBitmap>(1, 16_387, 2);
     check::<RoaringTreemap>(u32::MAX as u64 - 17, 16_387, 3);
 }
+
+#[test]
+fn dense_groups_keep_row_order_across_empty_pieces_and_uneven_boundaries() {
+    // The highest weight is a certainty item. Other weights occur in all,
+    // just one, or alternating pieces, including an incomplete last piece.
+    let n = 1_048_589usize;
+    let weights = (0..n)
+        .map(|i| {
+            let piece = i / n.div_ceil(8);
+            match i {
+                0 => 0.999999,
+                _ if i % 7 == 0 => 0.00005,
+                _ if i % 3 == 0 => (piece % 2 + 2) as f64 / 10_000.0,
+                _ => (piece + 4) as f64 / 10_000.0,
+            }
+        })
+        .collect::<Vec<_>>();
+    let pools = [2, 3, 10].map(|n| ThreadPoolBuilder::new().num_threads(n).build().unwrap());
+    for k in [3, 10_000] {
+        let run = || {
+            let mut rng = Xoshiro256PlusPlus::seed_from_u64(2027);
+            let rows = sample_pps_indices_with_rng(&weights, 4, k, &mut rng).unwrap();
+            (rows, rng.random::<[u64; 4]>())
+        };
+        let expected = with_serial_selection(run);
+        if k == 10_000 {
+            assert!(expected.0.contains(&0));
+        }
+        for pool in &pools {
+            let actual = pool.install(run);
+            assert!(
+                actual == expected,
+                "mismatch with {} workers",
+                pool.current_num_threads()
+            );
+        }
+    }
+}
+
+#[test]
+fn six_digit_groups_preserve_the_stream_and_allow_a_thread_local_rng() {
+    // Enough occupied bins for blockwise histogram restoration, with both
+    // an uneven split and a short last block of counters.
+    let weights: Vec<_> = (0..2_000_017)
+        .map(|i| (i % 65_537 + 1) as f64 / 65_538.0)
+        .collect();
+    let pool = ThreadPoolBuilder::new().num_threads(4).build().unwrap();
+    pool.install(|| {
+        let run = || {
+            let mut rng = Xoshiro256PlusPlus::seed_from_u64(42);
+            let rows = sample_pps_indices_with_rng(&weights, 6, 20_000, &mut rng).unwrap();
+            (rows, rng.random::<[u64; 4]>())
+        };
+        assert!(run() == with_serial_selection(run));
+
+        // ThreadRng is neither Send nor Sync.
+        let result = sample_pps_indices_with_rng(&weights, 6, 20_000, &mut rand::rng()).unwrap();
+        assert_eq!(result.len(), 20_000);
+    });
+}
