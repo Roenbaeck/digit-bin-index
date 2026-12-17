@@ -1,6 +1,6 @@
 [package]
 name = "digit-bin-index"
-version = "0.4.4"
+version = "0.5.0"
 edition = "2021"
 authors = ["Lars Rönnbäck <lars.ronnback@anchormodeling.com>"]
 license = "MIT"
@@ -39,4 +39,8 @@ codegen-units = 1  # Better optimizations, slower compiles
 
 [[bench]]
 name = "selection_benchmark"
+harness = false
+
+[[bench]]
+name = "slice_pps"
 harness = false

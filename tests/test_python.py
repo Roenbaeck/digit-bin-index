@@ -1,10 +1,31 @@
 import math
 import unittest
 
-from digit_bin_index import DigitBinIndex
+from digit_bin_index import DigitBinIndex, sample_pps_indices
 
 
 class DigitBinIndexPythonTests(unittest.TestCase):
+    def test_one_shot_pps_returns_seeded_row_positions(self):
+        weights = [0.9] + [0.01] * 100
+        rows = sample_pps_indices(weights, precision=2, k=10, seed=42)
+        self.assertEqual(rows, sample_pps_indices(weights, 2, 10, seed=42))
+        self.assertEqual(len(rows), 10)
+        self.assertEqual(len(set(rows)), 10)
+        self.assertIn(0, rows)
+        self.assertTrue(all(0 <= row < len(weights) for row in rows))
+        self.assertEqual(sample_pps_indices([], 6, 0), [])
+        self.assertEqual(sample_pps_indices([0.5], 6, 1), [0])
+
+    def test_one_shot_pps_errors(self):
+        with self.assertRaises(ValueError):
+            sample_pps_indices([0.3], 0, 1)
+        with self.assertRaises(ValueError):
+            sample_pps_indices([math.nan], 6, 0)
+        with self.assertRaises(ValueError):
+            sample_pps_indices([0.3], 6, 2, seed=1)
+        with self.assertRaises(OverflowError):
+            sample_pps_indices([0.3], 6, 1, seed=-1)
+
     def test_invalid_precision_raises_value_error(self):
         constructors = [
             lambda value: DigitBinIndex.with_precision(value),
