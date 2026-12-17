@@ -44,6 +44,7 @@ In simulations, forecasts, or statistical models (e.g., [mortality models](https
 *   **Four Explicit Sampling Designs**: Independent Bernoulli events (`select_bernoulli_many`), optimized sequential Wallenius draws (`select_and_remove`), exact Fisher draws over quantized weights (`select_many_and_remove`), and fixed-size PPS draws with exact first-order inclusion probabilities (`select_pps_many`).
 *   **Bounded Tree Traversal**: Radix traversal is O(P), where P is the fixed precision. Explicit `Vec`-leaf removal is linear in that leaf's occupancy, and exact Fisher batches also depend on occupied bins.
 *   **Memory Efficiency**: Combines a sparse radix tree with Roaring Bitmaps for efficient storage, especially for sparse or clustered weight distributions.
+*   **[Optional parallel selection](#parallel-selection)** uses Rayon to prepare large batches while preserving seeded results.
 *   **Python Integration**: Seamless Python bindings via `pyo3` for cross-language support.
 
 ---
@@ -453,6 +454,12 @@ Install from PyPI:
 pip install digit-bin-index
 ```
 
+Starting with 0.5.1, the PyPI wheels and source distribution include
+[parallel selection](#parallel-selection). Large batches can use multiple
+threads automatically. To limit the pool, set `RAYON_NUM_THREADS` before
+starting Python. Use `RAYON_NUM_THREADS=1` for serial execution, for example
+when running one simulation per process.
+
 ##### One PPS draw in Python
 
 ```python
@@ -532,7 +539,7 @@ Add to your `Cargo.toml`:
 
 ```toml
 [dependencies]
-digit-bin-index = "0.5.0"
+digit-bin-index = "0.5.1"
 ```
 
 When upgrading from 0.4, add a case for `DigitBinError::SampleSizeTooLarge`
@@ -582,6 +589,84 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 ```
+
+##### Parallel selection
+
+Rust selection runs serially by default. To enable the optional `parallel`
+Cargo feature, use this dependency in your application's `Cargo.toml`.
+
+```toml
+[dependencies]
+digit-bin-index = { version = "0.5.1", features = ["parallel"] }
+```
+
+Keep using the same selection methods. The library decides which preparation
+steps have enough work to use multiple threads.
+
+| Selection | Work that can run in parallel |
+| --- | --- |
+| `sample_pps_indices_with_rng` | Quantizing weights, counting dense bins, or sorting sparse rows |
+| `select_pps_many` | Collecting occupied weight bins from independent subtrees |
+| `select_bernoulli_many` | Collecting bins and preparing binomial distributions |
+| `select_many` (Fisher) | Collecting bins and building convolution blocks |
+
+These optimizations also apply to the corresponding removal and caller-RNG
+variants. Single draws and sequential Wallenius removals stay serial. For a
+fixed input, backend, RNG state and dependency versions, switching worker
+counts preserves the ordered results, subsequent RNG state and removals.
+All randomness and index updates stay on the calling thread.
+
+The library uses the current Rayon pool. Set `RAYON_NUM_THREADS` before the
+global pool starts, or use your own pool's `install` method. A one-worker pool
+runs serially. If you already distribute simulations across workers, wrap
+the selection **inside each worker** to keep its work on that thread.
+
+```rust
+use digit_bin_index::{with_serial_selection, DigitBinIndex};
+
+fn draw(index: &mut DigitBinIndex, k: u64) -> Option<Vec<(u64, f64)>> {
+    with_serial_selection(|| index.select_pps_many(k))
+}
+```
+
+The override is local to the current thread and lasts for the closure's
+duration.
+
+###### Choosing a worker count
+
+For **one-shot PPS with six-digit, uniformly distributed weights**, start
+with **2 workers at 500k rows, 4 at 1M and 6 at 4–10M** for a 1% sample.
+Drawing a larger share of the population often needs fewer workers to get
+close to the best time. Weight preparation can run in parallel, while
+sampling rows from each bin still uses the caller's RNG in order.
+
+Each cell gives the smallest tested pool within **5% of the fastest median**
+in both runs on a 10-core Apple M1 Pro. Columns give the number of rows
+drawn (`k`) or the fraction of the population drawn (`k / n`).
+
+| Population | 100 rows | 1% | 10% | 50% |
+| ---: | ---: | ---: | ---: | ---: |
+| 100k | 1 | 1 | 1 | 1 |
+| 500k | 2 | 2 | 2 | 2 |
+| 1M | 4 | 4 | 4 | 2 |
+| 4M | 6 | 6 | 6 | 2 |
+| 10M | 8 | 6 | 4 | 4 |
+
+Precision and repeated weights matter. For 10,000 draws from 1M rows,
+the recommendation rose from 4 to **8 workers** at four or eight digits,
+or with just 256 distinct weights at six digits. At 10M rows with 256
+weights and a 1% draw, try both 8 and 10.
+
+For an **existing index**, try **2–4 workers** for PPS and Bernoulli with
+many occupied bins, or **6–8** for Fisher batches that use convolution.
+Small draws that stay on a serial path gain nothing from a larger pool.
+
+For a mix of workloads, **8 workers** met the 5% cutoff in both runs for
+65 of 69 cases on this machine. Set `RAYON_NUM_THREADS=8` or reuse a pool
+sized for your usual workload. If you run several simulations concurrently,
+also measure total throughput with one worker per simulation. See the
+[worker sweep and timings](https://github.com/Roenbaeck/digit-bin-index/blob/main/benches/parallel.md#choosing-a-worker-count)
+to tune for your machine.
 
 ### License
 

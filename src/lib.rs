@@ -9,6 +9,16 @@
 //!
 //! For one PPS draw from a slice, [`sample_pps_indices_with_rng`] returns
 //! row positions without building a mutable index.
+//!
+//! The optional `parallel` feature uses the current Rayon pool for large
+//! batches. Random draws and removals retain their serial order. Use
+//! `with_serial_selection` inside a worker to disable parallel preparation
+//! on that thread.
+
+#[cfg(feature = "parallel")]
+mod parallel;
+#[cfg(feature = "parallel")]
+pub use parallel::with_serial_selection;
 
 mod pps;
 pub use pps::sample_pps_indices_with_rng;
@@ -279,6 +289,24 @@ struct FisherConvolutionBlock {
 }
 
 impl FisherConvolutionBlock {
+    fn build_all(bins: &[WeightBin], probabilities: &[f64]) -> Option<Vec<Self>> {
+        let size = FISHER_CONVOLUTION_BLOCK_SIZE;
+        let blocks = 0..bins.len().div_ceil(size);
+        let build = |i: usize| {
+            let start = i * size;
+            let end = (start + size).min(bins.len());
+            Self::build(start, &bins[start..end], &probabilities[start..end])
+        };
+        // Build independent PMFs in their original order. Each convolution,
+        // including the order of its floating-point sums, stays unchanged.
+        #[cfg(feature = "parallel")]
+        if bins.len() >= 16_384 && parallel::workers() > 1 {
+            use rayon::prelude::*;
+            return blocks.into_par_iter().with_min_len(8).map(build).collect();
+        }
+        blocks.map(build).collect()
+    }
+
     fn build(start: usize, bins: &[WeightBin], probabilities: &[f64]) -> Option<Self> {
         let root = FisherConvolutionNode::build(start, bins, probabilities)?;
         let mut cumulative = 0.0;
@@ -493,6 +521,13 @@ pub trait DigitBin: Clone + Default {
     /// Largest ID representable by this backend without truncation.
     const MAX_ID: u64;
 
+    // Only the built-in backends dispatch to the Sync-bound traversal.
+    #[cfg(feature = "parallel")]
+    #[doc(hidden)]
+    fn parallel_bins(_index: &DigitBinIndexGeneric<Self>) -> Option<parallel::Bins> {
+        None
+    }
+
     /// Creates an empty bin for a known number of IDs during batch construction.
     fn with_capacity(_capacity: usize) -> Self {
         Self::default()
@@ -517,6 +552,11 @@ pub trait DigitBin: Clone + Default {
 
 impl DigitBin for Vec<u32> {
     const MAX_ID: u64 = u32::MAX as u64;
+
+    #[cfg(feature = "parallel")]
+    fn parallel_bins(index: &DigitBinIndexGeneric<Self>) -> Option<parallel::Bins> {
+        Some(parallel::collect_bins(index))
+    }
 
     fn with_capacity(capacity: usize) -> Self {
         Vec::with_capacity(capacity)
@@ -598,6 +638,11 @@ impl DigitBin for Vec<u32> {
 impl DigitBin for RoaringBitmap {
     const MAX_ID: u64 = u32::MAX as u64;
 
+    #[cfg(feature = "parallel")]
+    fn parallel_bins(index: &DigitBinIndexGeneric<Self>) -> Option<parallel::Bins> {
+        Some(parallel::collect_bins(index))
+    }
+
     fn insert(&mut self, id: u64) -> bool {
         u32::try_from(id).is_ok_and(|id| self.insert(id))
     }
@@ -668,6 +713,11 @@ impl DigitBin for RoaringBitmap {
 
 impl DigitBin for RoaringTreemap {
     const MAX_ID: u64 = u64::MAX;
+
+    #[cfg(feature = "parallel")]
+    fn parallel_bins(index: &DigitBinIndexGeneric<Self>) -> Option<parallel::Bins> {
+        Some(parallel::collect_bins(index))
+    }
 
     fn insert(&mut self, id: u64) -> bool {
         self.insert(id)
@@ -2450,8 +2500,7 @@ impl<B: DigitBin> DigitBinIndexGeneric<B> {
             return Some(Vec::new());
         }
 
-        let mut bins = Vec::new();
-        Self::collect_weight_bins(&self.root, &mut bins);
+        let bins = self.weight_bins();
         let counts = Self::sample_bernoulli_counts(&bins, self.scale, rng)?;
         let num_selected = counts
             .iter()
@@ -2497,8 +2546,7 @@ impl<B: DigitBin> DigitBinIndexGeneric<B> {
             };
         }
 
-        let mut bins = Vec::new();
-        Self::collect_weight_bins(&self.root, &mut bins);
+        let bins = self.weight_bins();
         let counts = pps::sample_pps_counts(&bins, self.root.accumulated_value, num_to_draw, rng)?;
         self.extract_binned_counts(&counts, num_to_draw, with_removal, rng)
     }
@@ -2531,8 +2579,7 @@ impl<B: DigitBin> DigitBinIndexGeneric<B> {
         {
             return self.select_fisher_by_unique_rejection(num_to_draw, with_removal, rng);
         }
-        let mut bins = Vec::new();
-        Self::collect_weight_bins(&self.root, &mut bins);
+        let bins = self.weight_bins();
         let counts = Self::sample_fisher_counts(&bins, num_to_draw, self.count(), rng);
         self.extract_binned_counts(&counts, num_to_draw, with_removal, rng)
     }
@@ -2710,6 +2757,18 @@ impl<B: DigitBin> DigitBinIndexGeneric<B> {
         }
     }
 
+    fn weight_bins(&self) -> Vec<WeightBin> {
+        #[cfg(feature = "parallel")]
+        if parallel::should_split_index(self.precision, self.count()) {
+            if let Some(bins) = B::parallel_bins(self) {
+                return bins.0;
+            }
+        }
+        let mut bins = Vec::new();
+        Self::collect_weight_bins(&self.root, &mut bins);
+        bins
+    }
+
     fn collect_weight_bins(node: &Node<B>, bins: &mut Vec<WeightBin>) {
         match &node.content {
             NodeContent::DigitIndex(children) => {
@@ -2734,13 +2793,29 @@ impl<B: DigitBin> DigitBinIndexGeneric<B> {
         scale: f64,
         rng: &mut impl Rng,
     ) -> Option<Vec<u64>> {
+        let prepare =
+            |bin: &WeightBin| Binomial::new(bin.count, bin.scaled_weight as f64 / scale).ok();
+        #[cfg(feature = "parallel")]
+        if bins.len() >= parallel::BERNOULLI_BATCH && parallel::workers() > 1 {
+            use rayon::prelude::*;
+            // Preparing a binomial may require a power or square root. Reuse
+            // bounded scratch space and sample in bin order on this thread.
+            let mut distributions = Vec::new();
+            let mut counts = Vec::with_capacity(bins.len());
+            for chunk in bins.chunks(parallel::BERNOULLI_BATCH) {
+                chunk
+                    .par_iter()
+                    .with_min_len(1024)
+                    .map(prepare)
+                    .collect_into_vec(&mut distributions);
+                for distribution in &distributions {
+                    counts.push(distribution.as_ref()?.sample(rng));
+                }
+            }
+            return Some(counts);
+        }
         bins.iter()
-            .map(|bin| {
-                let probability = bin.scaled_weight as f64 / scale;
-                Binomial::new(bin.count, probability)
-                    .ok()
-                    .map(|distribution| distribution.sample(rng))
-            })
+            .map(|bin| prepare(bin).map(|d| d.sample(rng)))
             .collect()
     }
 
@@ -2834,15 +2909,7 @@ impl<B: DigitBin> DigitBinIndexGeneric<B> {
         }
 
         let target = usize::try_from(target).ok()?;
-        let mut blocks = Vec::with_capacity(bins.len().div_ceil(FISHER_CONVOLUTION_BLOCK_SIZE));
-        for start in (0..bins.len()).step_by(FISHER_CONVOLUTION_BLOCK_SIZE) {
-            let end = (start + FISHER_CONVOLUTION_BLOCK_SIZE).min(bins.len());
-            blocks.push(FisherConvolutionBlock::build(
-                start,
-                &bins[start..end],
-                &probabilities[start..end],
-            )?);
-        }
+        let blocks = FisherConvolutionBlock::build_all(bins, probabilities)?;
 
         let block_totals = FisherBlockConvolutionNode::sample_block_totals(
             &blocks,
@@ -3371,7 +3438,7 @@ mod tests {
     use super::*;
     use rand::{rngs::StdRng, seq::SliceRandom};
 
-    fn assert_mass_ordered<B: DigitBin>(node: &mut Node<B>, order_generation: u64) {
+    pub(super) fn assert_mass_ordered<B: DigitBin>(node: &mut Node<B>, order_generation: u64) {
         if let NodeContent::DigitIndex(children) = &mut node.content {
             children.ensure_order(order_generation);
             let ordered = children.ordered_digits();
@@ -3445,7 +3512,7 @@ mod tests {
         }
     }
 
-    fn assert_index_invariants<B: DigitBin>(index: &DigitBinIndexGeneric<B>) {
+    pub(super) fn assert_index_invariants<B: DigitBin>(index: &DigitBinIndexGeneric<B>) {
         let (count, mass, _) = aggregate_tree(&index.root);
         assert_eq!(count, index.count());
         assert_eq!(mass, index.root.accumulated_value);

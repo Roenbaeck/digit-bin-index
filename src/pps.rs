@@ -1,8 +1,13 @@
 use super::{precision_scale, quantize, DigitBinError, WeightBin};
 use rand::{seq::SliceRandom, Rng};
+#[cfg(feature = "parallel")]
+use rayon::prelude::*;
 
-// At most one million counters, even for nine-digit weights.
+// At most one million counters per histogram, even for nine-digit weights.
 const MAX_HISTOGRAM_LEN: usize = 1_000_000;
+
+#[cfg(feature = "parallel")]
+const MIN_CHUNK: usize = 128 * 1024;
 
 /// Draws `k` distinct zero-based row positions from a slice of size measures.
 ///
@@ -50,18 +55,7 @@ pub fn sample_pps_indices_with_rng(
         });
     }
 
-    let mut mass = 0u64;
-    let mut scaled = Vec::with_capacity(if k == 0 { 0 } else { weights.len() });
-    for &weight in weights {
-        let value = quantize(weight, scale as f64)?;
-        mass = mass
-            .checked_add(value)
-            .ok_or(DigitBinError::CapacityOverflow)?;
-        if k != 0 {
-            // Even the largest nine-digit weight fits in u32.
-            scaled.push(value as u32);
-        }
-    }
+    let (scaled, mass) = prepare(weights, scale, k != 0)?;
     if k == 0 {
         return Ok(Vec::new());
     }
@@ -91,6 +85,79 @@ pub fn sample_pps_indices_with_rng(
     }
 }
 
+fn prepare(weights: &[f64], scale: u64, store: bool) -> Result<(Vec<u32>, u64), DigitBinError> {
+    // At most nine digits per weight. When the population also fits u32, the
+    // sum cannot overflow u64, even if a chunk contains only maximum weights.
+    #[cfg(feature = "parallel")]
+    if store
+        && weights.len() >= 2 * MIN_CHUNK
+        && u32::try_from(weights.len()).is_ok()
+        && super::parallel::workers() > 1
+    {
+        let mut scaled = vec![0; weights.len()];
+        let masses: Vec<Result<u64, DigitBinError>> = weights
+            .par_chunks(MIN_CHUNK)
+            .zip(scaled.par_chunks_mut(MIN_CHUNK))
+            .map(|(input, output)| {
+                let mut mass = 0;
+                for (&weight, slot) in input.iter().zip(output) {
+                    let value = quantize(weight, scale as f64)?;
+                    *slot = value as u32;
+                    mass += value;
+                }
+                Ok(mass)
+            })
+            .collect();
+        // Resolve errors in input order even if a later chunk finishes first.
+        return Ok((scaled, masses.into_iter().sum::<Result<_, _>>()?));
+    }
+
+    let mut mass = 0u64;
+    let mut scaled = Vec::with_capacity(if store { weights.len() } else { 0 });
+    for &weight in weights {
+        let value = quantize(weight, scale as f64)?;
+        mass = mass
+            .checked_add(value)
+            .ok_or(DigitBinError::CapacityOverflow)?;
+        if store {
+            scaled.push(value as u32);
+        }
+    }
+    Ok((scaled, mass))
+}
+
+fn histogram(scaled: &[u32], slots: usize) -> Vec<u32> {
+    let count = |chunk: &[u32]| {
+        let mut offsets = vec![0u32; slots];
+        for &weight in chunk {
+            offsets[weight as usize] += 1;
+        }
+        offsets
+    };
+
+    #[cfg(feature = "parallel")]
+    {
+        // Cap private counters at eight million in total and at one per row.
+        let parts = (scaled.len() / slots.max(MIN_CHUNK)).min(8);
+        if parts >= 2 {
+            let workers = parts.min(super::parallel::workers());
+            if workers > 1 {
+                return scaled
+                    .par_chunks(scaled.len().div_ceil(workers))
+                    .map(count)
+                    .reduce_with(|mut a, b| {
+                        for (sum, &value) in a.iter_mut().zip(&b) {
+                            *sum += value;
+                        }
+                        a
+                    })
+                    .expect("at least two chunks");
+            }
+        }
+    }
+    count(scaled)
+}
+
 fn sample_dense(
     scaled: &[u32],
     slots: usize,
@@ -98,10 +165,7 @@ fn sample_dense(
     k: u64,
     rng: &mut impl Rng,
 ) -> Result<Vec<usize>, DigitBinError> {
-    let mut offsets = vec![0u32; slots];
-    for &weight in scaled {
-        offsets[weight as usize] += 1;
-    }
+    let mut offsets = histogram(scaled, slots);
     let bins: Vec<_> = offsets
         .iter()
         .enumerate()
@@ -147,6 +211,17 @@ fn sample_dense(
     Ok(result)
 }
 
+fn sort_rows(rows: &mut [usize], scaled: &[u32]) {
+    // Including the original position makes the key unique for equal weights.
+    let key = |&row: &usize| (scaled[row], row);
+    #[cfg(feature = "parallel")]
+    if rows.len() >= 2 * MIN_CHUNK && super::parallel::workers() > 1 {
+        rows.par_sort_unstable_by_key(key);
+        return;
+    }
+    rows.sort_unstable_by_key(key);
+}
+
 fn sample_sparse(
     scaled: &[u32],
     mass: u64,
@@ -154,7 +229,7 @@ fn sample_sparse(
     rng: &mut impl Rng,
 ) -> Result<Vec<usize>, DigitBinError> {
     let mut rows: Vec<_> = (0..scaled.len()).collect();
-    rows.sort_unstable_by_key(|&row| (scaled[row], row));
+    sort_rows(&mut rows, scaled);
     let groups = rows.chunk_by(|&a, &b| scaled[a] == scaled[b]);
     let bins: Vec<_> = groups
         .clone()
