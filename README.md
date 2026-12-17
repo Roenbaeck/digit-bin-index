@@ -10,6 +10,10 @@ weighted sampling designs:
 *   **Simultaneous Sampling (Fisher's)**: Modeled by `select_many_and_remove`, where a batch of unique items is selected and removed together.
 *   **Marginal Inclusion Sampling (PPS)**: Modeled by `select_pps_many` and `select_pps_many_and_remove`, where weights specify desired first-order inclusion probabilities in a fixed-size sample.
 
+For a single PPS draw, use [`sample_pps_indices_with_rng`](#one-pps-draw-from-a-rust-slice)
+in Rust or [`sample_pps_indices`](#one-pps-draw-in-python) in Python. Both
+return row positions directly and skip building the mutable radix tree.
+
 ### The Core Problem
 
 In simulations, forecasts, or statistical models (e.g., [mortality models](https://www.ncbi.nlm.nih.gov/pmc/articles/PMC4060603/), Monte Carlo simulations, or machine learning sampling), managing a large, dynamic set of probabilities is common. A key task is to randomly select items based on their weights, often removing them afterward, and repeat this process efficiently. For datasets with millions of items, achieving high performance while maintaining reasonable accuracy is a significant challenge, especially for complex distributions like Wallenius' or Fisher's.
@@ -67,6 +71,36 @@ new distribution. Equal weights reduce the fixed-size methods to their ordinary
 unweighted counterparts. In survey-sampling terminology, independent Bernoulli
 inclusion is also called [Poisson sampling](https://www150.statcan.gc.ca/n1/pub/12-001-x/2016001/article/14543/04-eng.htm),
 where independent selections produce a random sample size.
+
+#### One PPS draw from a Rust slice
+
+When all weights change before the next draw, the slice position can serve
+as the ID. Pass the weights, decimal precision, sample size and a seeded RNG.
+
+```rust
+use digit_bin_index::sample_pps_indices_with_rng;
+use rand::{rngs::StdRng, SeedableRng};
+
+let mut rng = StdRng::seed_from_u64(42);
+let weights = [0.9, 0.1, 0.1];
+let rows = sample_pps_indices_with_rng(&weights, 6, 2, &mut rng).unwrap();
+assert_eq!(rows.len(), 2);
+assert!(rows.contains(&0)); // This row is included with certainty.
+```
+
+Weights must be finite and strictly between zero and one. Precision is
+1–9 digits. The caller chooses `k`. Drawing zero rows validates the weights
+and returns an empty vector, even for an empty slice. Requesting more rows
+than available returns `DigitBinError::SampleSizeTooLarge`. Validation errors
+and zero draws leave the RNG untouched.
+
+For the same precision, RNG state and `rand` version, the ordered result and
+next RNG state match a fresh `DigitBinIndex::small` populated in input order
+with consecutive IDs starting at zero, where those IDs fit in `u32`. Other
+backends use the same PPS design but may order IDs differently. Keep an index
+when you need repeated draws, explicit IDs or updates. See the
+[slice benchmark](https://github.com/Roenbaeck/digit-bin-index/blob/main/benches/slice_pps.md)
+for time and memory measurements.
 
 #### Mortality Over Time
 
@@ -419,6 +453,22 @@ Install from PyPI:
 pip install digit-bin-index
 ```
 
+##### One PPS draw in Python
+
+```python
+from digit_bin_index import sample_pps_indices
+
+rows = sample_pps_indices([0.9, 0.1, 0.1], precision=6, k=2, seed=42)
+assert len(rows) == 2 and 0 in rows
+```
+
+The function returns zero-based positions. Pass an unsigned 64-bit seed to
+repeat a draw with the same package version. Omitting the seed uses system
+randomness. The Python binding uses the same sampling code as Rust with a
+fresh `WyRand` generator for each call.
+
+##### Using a mutable index
+
 Example usage:
 
 ```python
@@ -482,8 +532,12 @@ Add to your `Cargo.toml`:
 
 ```toml
 [dependencies]
-digit-bin-index = "0.4.4"
+digit-bin-index = "0.5.0"
 ```
+
+When upgrading from 0.4, add a case for `DigitBinError::SampleSizeTooLarge`
+if you match every error variant explicitly. The slice sampler returns this
+error when `k` exceeds the number of input rows.
 
 Example usage:
 

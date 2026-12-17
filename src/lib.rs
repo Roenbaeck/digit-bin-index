@@ -6,8 +6,14 @@
 //! items where probabilities are approximate and high performance is critical,
 //! including independent Bernoulli events, sequential Wallenius sampling,
 //! simultaneous Fisher sampling, and fixed-size PPS cohorts.
+//!
+//! For one PPS draw from a slice, [`sample_pps_indices_with_rng`] returns
+//! row positions without building a mutable index.
 
-use rand::{distr::Distribution, seq::SliceRandom, Rng, SeedableRng};
+mod pps;
+pub use pps::sample_pps_indices_with_rng;
+
+use rand::{distr::Distribution, Rng, SeedableRng};
 use rand_distr::Binomial;
 use roaring::{RoaringBitmap, RoaringTreemap};
 use std::collections::HashSet;
@@ -23,20 +29,22 @@ const FISHER_CONVOLUTION_MIN_BINS: usize = 4_096;
 const FISHER_CONVOLUTION_MAX_BIN_COUNT: u64 = 64;
 const FISHER_CONVOLUTION_TAIL_BLOCKS: usize = 16;
 
-/// Errors produced while constructing or mutating an index.
+/// Errors produced while constructing, mutating or sampling.
 #[derive(Debug, Clone, PartialEq)]
 pub enum DigitBinError {
     /// Precision must be in the inclusive range `1..=9`.
     InvalidPrecision(u64),
     /// Weights must be finite and strictly between zero and one.
     InvalidWeight(f64),
+    /// A sample without replacement cannot exceed the population size.
+    SampleSizeTooLarge { requested: u64, available: u64 },
     /// The selected backend cannot represent this ID without truncation.
     IdOutOfRange { id: u64, maximum: u64 },
     /// IDs are unique across the complete index, including different weights.
     DuplicateId(u64),
     /// An aggregate count or scaled-weight sum would exceed `u64::MAX`.
     CapacityOverflow,
-    /// Internal aggregate state was inconsistent during subtraction.
+    /// Internal aggregates or sampling counts were inconsistent.
     InvariantViolation,
 }
 
@@ -55,6 +63,13 @@ impl fmt::Display for DigitBinError {
                     "weight must be finite and strictly between 0 and 1, got {weight}"
                 )
             }
+            Self::SampleSizeTooLarge {
+                requested,
+                available,
+            } => write!(
+                formatter,
+                "cannot draw {requested} distinct rows from {available} weights"
+            ),
             Self::IdOutOfRange { id, maximum } => {
                 write!(
                     formatter,
@@ -73,6 +88,26 @@ impl fmt::Display for DigitBinError {
 }
 
 impl std::error::Error for DigitBinError {}
+
+fn precision_scale(precision: u8) -> Result<u64, DigitBinError> {
+    if precision == 0 || usize::from(precision) > MAX_PRECISION {
+        return Err(DigitBinError::InvalidPrecision(u64::from(precision)));
+    }
+    Ok(10u64.pow(u32::from(precision)))
+}
+
+/// Quantizes a finite weight in `(0, 1)` to the nearest representable bin.
+/// Values within half a bin of either boundary are clamped to the smallest
+/// or largest representable positive weight.
+fn quantize(weight: f64, scale: f64) -> Result<u64, DigitBinError> {
+    if !weight.is_finite() || weight <= 0.0 || weight >= 1.0 {
+        return Err(DigitBinError::InvalidWeight(weight));
+    }
+
+    let maximum = scale as u64 - 1;
+    let scaled = (weight * scale).round() as u64;
+    Ok(scaled.clamp(1, maximum))
+}
 
 #[derive(Clone)]
 struct IndexRng(WyRand);
@@ -943,10 +978,7 @@ impl DigitBinIndex {
         precision: u8,
         capacity: u64,
     ) -> Result<Self, DigitBinError> {
-        if precision == 0 || usize::from(precision) > MAX_PRECISION {
-            return Err(DigitBinError::InvalidPrecision(u64::from(precision)));
-        }
-        let max_bins = 10u64.pow(precision as u32);
+        let max_bins = precision_scale(precision)?;
         if capacity / max_bins > 1_000_000_000 {
             Ok(DigitBinIndex::Large(
                 DigitBinIndexGeneric::<RoaringTreemap>::try_with_precision(precision)?,
@@ -962,7 +994,7 @@ impl DigitBinIndex {
         }
     }
 
-    /// Creates a new DigitBinIndex with Vec<u32> bins and the specified precision.
+    /// Creates a new DigitBinIndex with `Vec<u32>` bins and the specified precision.
     ///
     /// Optimized for small to medium-sized problems (average <= 1,000 items per bin).
     /// IDs above `u32::MAX` are rejected by mutation methods.
@@ -973,7 +1005,7 @@ impl DigitBinIndex {
     ///
     /// # Returns
     ///
-    /// A new `DigitBinIndex` instance with Vec<u32> bins.
+    /// A new `DigitBinIndex` instance with `Vec<u32>` bins.
     ///
     /// # Panics
     ///
@@ -1722,13 +1754,11 @@ impl<B: DigitBin> DigitBinIndexGeneric<B> {
 
     /// Constructs an index after validating that `precision` is in `1..=9`.
     pub fn try_with_precision(precision: u8) -> Result<Self, DigitBinError> {
-        if precision == 0 || usize::from(precision) > MAX_PRECISION {
-            return Err(DigitBinError::InvalidPrecision(u64::from(precision)));
-        }
+        let scale = precision_scale(precision)? as f64;
         Ok(Self {
             root: Node::new_internal(),
             precision,
-            scale: 10f64.powi(precision as i32),
+            scale,
             rng: IndexRng(WyRand::from_os_rng()),
             order_generation: 0,
             ids: RoaringTreemap::new(),
@@ -1740,25 +1770,12 @@ impl<B: DigitBin> DigitBinIndexGeneric<B> {
         self.precision
     }
 
-    /// Quantizes a finite weight in `(0, 1)` to the nearest representable bin.
-    /// Values within half a bin of either boundary are clamped to the smallest
-    /// or largest representable positive weight.
-    fn quantize(&self, weight: f64) -> Result<u64, DigitBinError> {
-        if !weight.is_finite() || weight <= 0.0 || weight >= 1.0 {
-            return Err(DigitBinError::InvalidWeight(weight));
-        }
-
-        let maximum = self.scale as u64 - 1;
-        let scaled = (weight * self.scale).round() as u64;
-        Ok(scaled.clamp(1, maximum))
-    }
-
     fn weight_to_digits(
         &self,
         weight: f64,
         digits: &mut [u8; MAX_PRECISION],
     ) -> Result<u64, DigitBinError> {
-        let scaled = self.quantize(weight)?;
+        let scaled = quantize(weight, self.scale)?;
         Self::scaled_to_digits(scaled, self.precision, digits);
         Ok(scaled)
     }
@@ -1900,7 +1917,7 @@ impl<B: DigitBin> DigitBinIndexGeneric<B> {
             if !pending_ids.insert(id) {
                 return Err(DigitBinError::DuplicateId(id));
             }
-            let scaled = self.quantize(weight)?;
+            let scaled = quantize(weight, self.scale)?;
             total_scaled = total_scaled
                 .checked_add(scaled)
                 .ok_or(DigitBinError::CapacityOverflow)?;
@@ -2482,7 +2499,7 @@ impl<B: DigitBin> DigitBinIndexGeneric<B> {
 
         let mut bins = Vec::new();
         Self::collect_weight_bins(&self.root, &mut bins);
-        let counts = Self::sample_pps_counts(&bins, num_to_draw, rng)?;
+        let counts = pps::sample_pps_counts(&bins, self.root.accumulated_value, num_to_draw, rng)?;
         self.extract_binned_counts(&counts, num_to_draw, with_removal, rng)
     }
 
@@ -2725,84 +2742,6 @@ impl<B: DigitBin> DigitBinIndexGeneric<B> {
                     .map(|distribution| distribution.sample(rng))
             })
             .collect()
-    }
-
-    /// Random-order systematic PPS over equal-weight bins. Each non-certainty
-    /// item has inclusion probability `remaining_draws * weight / remaining_mass`.
-    /// A uniform integer offset makes each bin's expected selected count exact
-    /// for the quantized integer weights, while the final count is always fixed.
-    fn sample_pps_counts(
-        bins: &[WeightBin],
-        num_to_draw: u64,
-        rng: &mut impl Rng,
-    ) -> Option<Vec<u64>> {
-        if bins.is_empty() {
-            return None;
-        }
-
-        let bin_masses: Vec<u64> = bins
-            .iter()
-            .map(|bin| bin.count.checked_mul(bin.scaled_weight))
-            .collect::<Option<_>>()?;
-        let mut remaining_mass = bin_masses
-            .iter()
-            .try_fold(0u64, |total, &mass| total.checked_add(mass))?;
-        let mut remaining_draws = num_to_draw;
-        let mut selected_counts = vec![0u64; bins.len()];
-        let mut is_certain = vec![false; bins.len()];
-
-        // Water-fill inclusion probabilities. An item becomes certain whenever
-        // the proportional target lambda * weight reaches one; lambda is then
-        // recomputed over the remaining population.
-        let maximum_weight = bins.iter().map(|bin| bin.scaled_weight).max()?;
-        if u128::from(remaining_draws) * u128::from(maximum_weight) >= u128::from(remaining_mass) {
-            let mut descending_weight: Vec<usize> = (0..bins.len()).collect();
-            descending_weight.sort_unstable_by(|&left, &right| {
-                bins[right].scaled_weight.cmp(&bins[left].scaled_weight)
-            });
-            for index in descending_weight {
-                if u128::from(remaining_draws) * u128::from(bins[index].scaled_weight)
-                    < u128::from(remaining_mass)
-                {
-                    break;
-                }
-                selected_counts[index] = bins[index].count;
-                is_certain[index] = true;
-                remaining_draws = remaining_draws.checked_sub(bins[index].count)?;
-                remaining_mass = remaining_mass.checked_sub(bin_masses[index])?;
-                if remaining_draws == 0 {
-                    return Some(selected_counts);
-                }
-            }
-        }
-        if remaining_mass == 0 {
-            return None;
-        }
-
-        let mut randomized_bins: Vec<usize> = (0..bins.len())
-            .filter(|&index| !is_certain[index])
-            .collect();
-        randomized_bins.shuffle(rng);
-
-        let denominator = u128::from(remaining_mass);
-        let offset = u128::from(rng.random_range(0..remaining_mass));
-        let mut cumulative_numerator = 0u128;
-        let mut previous_boundary = 0u128;
-        for index in randomized_bins {
-            let numerator = u128::from(remaining_draws) * u128::from(bin_masses[index]);
-            cumulative_numerator = cumulative_numerator.checked_add(numerator)?;
-            let boundary = (cumulative_numerator + offset) / denominator;
-            let selected = u64::try_from(boundary.checked_sub(previous_boundary)?).ok()?;
-            if selected > bins[index].count {
-                return None;
-            }
-            selected_counts[index] = selected;
-            previous_boundary = boundary;
-        }
-        if previous_boundary != u128::from(remaining_draws) {
-            return None;
-        }
-        Some(selected_counts)
     }
 
     fn sample_fisher_counts(
@@ -3260,15 +3199,35 @@ mod python {
 
     fn python_error(error: DigitBinError) -> PyErr {
         match error {
-            DigitBinError::InvalidPrecision(_) | DigitBinError::InvalidWeight(_) => {
-                PyValueError::new_err(error.to_string())
-            }
+            DigitBinError::InvalidPrecision(_)
+            | DigitBinError::SampleSizeTooLarge { .. }
+            | DigitBinError::InvalidWeight(_) => PyValueError::new_err(error.to_string()),
             DigitBinError::IdOutOfRange { .. } | DigitBinError::CapacityOverflow => {
                 PyOverflowError::new_err(error.to_string())
             }
             DigitBinError::DuplicateId(_) => PyValueError::new_err(error.to_string()),
             DigitBinError::InvariantViolation => PyRuntimeError::new_err(error.to_string()),
         }
+    }
+
+    /// Return k distinct zero-based positions using fixed-size PPS sampling.
+    /// Use weights in (0, 1) and precision from 1 to 9. Supply an unsigned
+    /// 64-bit seed to reproduce a draw with the same package version.
+    #[pyfunction]
+    #[pyo3(signature = (weights, precision, k, seed=None))]
+    fn sample_pps_indices(
+        py: Python<'_>,
+        weights: Vec<f64>,
+        precision: i64,
+        k: u64,
+        seed: Option<u64>,
+    ) -> PyResult<Vec<usize>> {
+        let precision = python_precision(precision)?;
+        py.detach(move || {
+            let mut rng = seed.map_or_else(WyRand::from_os_rng, WyRand::seed_from_u64);
+            sample_pps_indices_with_rng(&weights, precision, k, &mut rng)
+        })
+        .map_err(python_error)
     }
 
     #[pyclass(name = "DigitBinIndex")]
@@ -3398,6 +3357,7 @@ mod python {
 
     #[pymodule]
     fn digit_bin_index(_py: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
+        m.add_function(wrap_pyfunction!(sample_pps_indices, m)?)?;
         m.add_class::<PyDigitBinIndex>()?;
         Ok(())
     }
@@ -3409,7 +3369,7 @@ mod build_bench;
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rand::rngs::StdRng;
+    use rand::{rngs::StdRng, seq::SliceRandom};
 
     fn assert_mass_ordered<B: DigitBin>(node: &mut Node<B>, order_generation: u64) {
         if let NodeContent::DigitIndex(children) = &mut node.content {
